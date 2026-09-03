@@ -17,7 +17,9 @@ The React client has persisted browser-side chat history, source switching, an e
 
 ## Deployment
 
-This repository includes `render.yaml`. Create a new Render Blueprint from the repository, set the `OPENROUTER_API_KEY` secret, deploy, then run `python -m scripts.scrape` from the Render shell. The configured persistent disk keeps the catalogue between deploys. A scheduled job or platform cron can invoke that command daily.
+This repository includes a free-tier `render.yaml`. Push the repository to GitHub or GitLab, create a new Render Blueprint from it, set the `OPENROUTER_API_KEY` secret, and deploy. The Docker build runs the approved scraper and embeds the resulting SQLite catalogue in the image, because Render's free web services do not support persistent disks. The seeded catalogue is restored on every cold start; redeploy the service whenever you want to refresh it.
+
+Free Render services spin down after inactivity and can take about a minute to wake. This configuration is intended for demos and hobby use. For continuously refreshed production data, use a paid persistent disk or migrate the catalogue to a managed database.
 
 ## Safety and data boundaries
 

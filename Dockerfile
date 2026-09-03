@@ -22,7 +22,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY --from=frontend-build /web/dist ./app/static
 COPY scripts ./scripts
-RUN mkdir -p /app/data && chown -R app:app /app
+RUN mkdir -p /app/data
+# Render's free filesystem is ephemeral. Seed the SQLite catalogue into the
+# immutable image so it is restored on every cold start or instance restart.
+RUN python -m scripts.scrape
+RUN python -c "from pathlib import Path; import sqlite3; p=Path('/app/data/listings.db'); assert p.exists() and sqlite3.connect(p).execute('SELECT count(*) FROM listings').fetchone()[0] > 0, 'catalogue seed is empty'"
+RUN chown -R app:app /app
 
 USER app
 EXPOSE 8000

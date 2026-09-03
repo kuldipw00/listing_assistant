@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     database_path: Path = Path("data/listings.db")
     allowed_origins: str = "http://localhost:8000"
     scrape_user_agent: str = "DarListingsResearchBot/1.0 (+contact@example.com)"
-    darglobal_start_url: AnyHttpUrl = "https://darglobal.co.uk/properties/"
+    darglobal_start_url: AnyHttpUrl = "https://darglobal.co.uk/projects/apartments"
     wasalt_start_url: AnyHttpUrl = "https://wasalt.sa/en/sale/search?countryId=1&propertyFor=sale&type=residential&project=true"
     log_level: str = "INFO"
     max_request_bytes: int = Field(default=16_384, ge=1_024, le=1_000_000)

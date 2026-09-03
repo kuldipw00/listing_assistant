@@ -43,6 +43,16 @@ class ConversationTurn(BaseModel):
         return " ".join(value.split())
 
 
+class QueryPlan(BaseModel):
+    location: str | None = Field(default=None, max_length=100)
+    property_type: str | None = Field(default=None, max_length=100)
+    bedrooms: int | None = Field(default=None, ge=0, le=100)
+    min_price: float | None = Field(default=None, ge=0)
+    max_price: float | None = Field(default=None, ge=0)
+    sort: Literal["relevance", "price_asc", "price_desc"] = "relevance"
+    limit: int = Field(default=6, ge=1, le=10)
+
+
 class Citation(BaseModel):
     title: str
     url: HttpUrl

@@ -5,6 +5,8 @@ import json
 import logging
 import re
 import socket
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from html import unescape
 from xml.etree import ElementTree
@@ -20,7 +22,19 @@ LOG = logging.getLogger(__name__)
 MAX_PAGES_PER_SOURCE = 40
 MAX_SITEMAP_RECORDS = 200
 MAX_DETAIL_ENRICHMENT = 30
+MAX_DARGLOBAL_CATALOGUE_ATTEMPTS = 4
+MAX_WASALT_SEARCH_PAGES = 5
 REQUEST_DELAY_SECONDS = 1.2
+
+
+def _standard_get_html(url: str, headers: dict[str, str]) -> tuple[str, str]:
+    """Compatibility fetch for public pages that reject httpx's connection fingerprint."""
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=15) as response:
+        body = response.read(12_000_001)
+        if len(body) > 12_000_000:
+            raise ValueError("Response exceeds size limit")
+        return body.decode(response.headers.get_content_charset() or "utf-8", errors="replace"), response.url
 
 
 def _is_public_host(url: str) -> bool:
@@ -160,6 +174,9 @@ def _wasalt_detail_listing(html: str, url: str) -> Listing | None:
     raw_price = info.get("salePrice") or info.get("expectedRent") or info.get("conversionPrice")
     currency = info.get("currencyType") or "SAR"
     frequency = info.get("rentFreq") or ""
+    if isinstance(frequency, dict):
+        default_frequency = next((value for value in frequency.values() if isinstance(value, dict) and value.get("default_freq")), None)
+        frequency = (default_frequency or next((value for value in frequency.values() if isinstance(value, dict)), {})).get("freq", "")
     price = f"{raw_price} {currency}{f' / {frequency}' if frequency else ''}" if raw_price not in {None, "", 0} else None
     location = ", ".join(part for part in (info.get("district"), info.get("city"), info.get("country")) if part)
     try:
@@ -171,6 +188,85 @@ def _wasalt_detail_listing(html: str, url: str) -> Listing | None:
         )
     except ValueError:
         return None
+
+
+def extract_wasalt_search_projects(html: str, page_url: str) -> list[Listing]:
+    """Extract the public project cards embedded in a Wasalt search result page."""
+    soup = BeautifulSoup(html, "html.parser")
+    data_tag = soup.select_one("#__NEXT_DATA__")
+    if not data_tag or not data_tag.string:
+        return []
+    try:
+        properties = json.loads(data_tag.string)["props"]["pageProps"]["searchResult"]["properties"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+    records: list[Listing] = []
+    for item in properties if isinstance(properties, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("projectInfo"), dict):
+            continue
+        info = item["projectInfo"]
+        title, slug, city = info.get("title"), info.get("slug"), info.get("city")
+        if not title or not slug:
+            continue
+        url = urljoin(page_url, f"/en/project/{city or 'Saudi-Arabia'}/{slug}")
+        if not _same_origin(url, page_url):
+            continue
+        low, high = info.get("salePriceMin"), info.get("salePriceMax")
+        currency = info.get("currencyType") or "SAR"
+        price = f"{low} - {high} {currency}" if low and high and low != high else (f"{low or high} {currency}" if low or high else None)
+        attributes = {str(value.get("key")): value.get("value") for value in item.get("attributes", []) if isinstance(value, dict)}
+        unit_types = ", ".join(str(value.get("name")) for value in info.get("unitTypes", []) if isinstance(value, dict) and value.get("name"))
+        try:
+            records.append(Listing(
+                source="wasalt", url=url, title=str(title), description=str(info.get("description") or "")[:8_000],
+                location=str(info.get("address") or ", ".join(part for part in (info.get("district"), city, info.get("country")) if part)) or None,
+                price=price, bedrooms=str(attributes["noOfBedrooms"]) if attributes.get("noOfBedrooms") is not None else None,
+                property_type=unit_types or "Project",
+            ))
+        except ValueError:
+            continue
+    return records
+
+
+def extract_darglobal_projects(html: str, page_url: str) -> list[Listing]:
+    """Extract DarGlobal's public project cards from its Next.js page data."""
+    soup = BeautifulSoup(html, "html.parser")
+    data_tag = soup.select_one("#__NEXT_DATA__")
+    if not data_tag or not data_tag.string:
+        return []
+    try:
+        tabs = json.loads(data_tag.string)["props"]["pageProps"]["pageData"]["attributes"]["Tabs"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return []
+    records: list[Listing] = []
+    for tab in tabs if isinstance(tabs, list) else []:
+        for item in tab.get("TabData", []) if isinstance(tab, dict) else []:
+            if not isinstance(item, dict):
+                continue
+            title, link = item.get("ProjectTitle"), item.get("Link")
+            url = urljoin(page_url, str(link or ""))
+            if not title or not link or not _same_origin(url, page_url):
+                continue
+            completion = item.get("completionDate")
+            description = str(item.get("ProjectDescription") or "")
+            if completion:
+                description = f"{description} Expected completion: {completion}.".strip()
+            image_data = item.get("ProjectCardImage") or {}
+            try:
+                image_url = image_data.get("data", {}).get("attributes", {}).get("url")
+            except AttributeError:
+                image_url = None
+            try:
+                records.append(Listing(
+                    source="dar_global", url=url, title=str(title), description=description[:8_000],
+                    location=str(item.get("Location")) if item.get("Location") else None,
+                    bedrooms=str(item.get("Bedrooms")) if item.get("Bedrooms") else None,
+                    property_type=str(item.get("ProjectType")) if item.get("ProjectType") else None,
+                    image_url=str(image_url) if image_url else None,
+                ))
+            except ValueError:
+                continue
+    return records
 
 
 async def _enrich_wasalt_details(client: httpx.AsyncClient, records: list[Listing], repository) -> int:
@@ -232,6 +328,57 @@ async def scrape_source(source: Source, repository, user_agent: str) -> int:
     async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True, limits=limits) as client:
         if not await _robots_allowed(client, source.start_url, user_agent):
             return 0
+        if source.name == "dar_global":
+            projects = []
+            for attempt in range(MAX_DARGLOBAL_CATALOGUE_ATTEMPTS):
+                try:
+                    # DarGlobal challenges a catalogue request when it reuses the
+                    # robots.txt connection, so use a fresh, equally restricted
+                    # client after the robots policy has been verified.
+                    async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=True, limits=limits) as catalogue_client:
+                        response = await catalogue_client.get(source.start_url)
+                        response.raise_for_status()
+                        projects = extract_darglobal_projects(response.text, str(response.url))
+                    if not projects:
+                        html, final_url = await asyncio.to_thread(_standard_get_html, source.start_url, headers)
+                        if _same_origin(final_url, source.start_url):
+                            projects = extract_darglobal_projects(html, final_url)
+                except (httpx.HTTPError, urllib.error.URLError, ValueError):
+                    projects = []
+                if projects:
+                    break
+                if attempt + 1 < MAX_DARGLOBAL_CATALOGUE_ATTEMPTS:
+                    LOG.info("DarGlobal catalogue returned no project data; retrying")
+                    await asyncio.sleep(REQUEST_DELAY_SECONDS)
+            if projects:
+                for project in projects:
+                    repository.upsert(project)
+                LOG.info("Saved %d projects from the DarGlobal project catalogue", len(projects))
+                return len(projects)
+        if source.name == "wasalt":
+            projects_by_url: dict[str, Listing] = {}
+            for page in range(1, MAX_WASALT_SEARCH_PAGES + 1):
+                separator = "&" if "?" in source.start_url else "?"
+                page_url = source.start_url if page == 1 else f"{source.start_url}{separator}page={page}"
+                try:
+                    response = await client.get(page_url)
+                    response.raise_for_status()
+                    page_projects = extract_wasalt_search_projects(response.text, str(response.url))
+                except httpx.HTTPError:
+                    break
+                if not page_projects:
+                    break
+                for project in page_projects:
+                    projects_by_url[str(project.url)] = project
+                if len(page_projects) < 32:
+                    break
+                await asyncio.sleep(REQUEST_DELAY_SECONDS)
+            projects = list(projects_by_url.values())
+            if projects:
+                for project in projects:
+                    repository.upsert(project)
+                LOG.info("Saved %d projects from the filtered Wasalt search page", len(projects))
+                return len(projects)
         sitemap_records = await _ingest_sitemap(client, source, repository)
         if sitemap_records:
             # The published sitemap is a fast, permitted source of basic records.

@@ -2,7 +2,7 @@ import sqlite3
 import re
 from pathlib import Path
 
-from app.models import Listing
+from app.models import Listing, QueryPlan
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS listings (
@@ -38,15 +38,18 @@ END;
 CREATE INDEX IF NOT EXISTS idx_listings_source ON listings(source);
 """
 
-STOP_WORDS = frozenset({"a", "an", "and", "are", "below", "find", "for", "in", "list", "me", "of", "please", "show", "the", "under", "with"})
-TERM_ALIASES = {"apartments": "apartment", "flats": "apartment", "homes": "house", "properties": "property", "villas": "villa", "projects": "project", "bedrooms": "bedroom"}
+STOP_WORDS = frozenset({"a", "an", "and", "are", "available", "below", "find", "for", "from", "get", "in", "list", "located", "looking", "me", "of", "please", "show", "the", "under", "want", "what", "which", "with"})
+GENERIC_CATALOGUE_WORDS = frozenset({"catalogue", "listings", "properties", "property"})
+TERM_ALIASES = {"apartments": "apartment", "flats": "apartment", "homes": "house", "villas": "villa", "projects": "project", "bedrooms": "bedroom"}
 
 
 def search_terms(query: str) -> list[str]:
     terms = []
     for raw in re.findall(r"[\w]+", query.lower(), flags=re.UNICODE):
+        if raw in GENERIC_CATALOGUE_WORDS:
+            continue
         term = TERM_ALIASES.get(raw, raw)
-        if len(term) > 1 and term not in STOP_WORDS and term not in terms:
+        if (len(term) > 1 or term.isdigit()) and term not in STOP_WORDS and term not in terms:
             terms.append(term)
     return terms[:12]
 
@@ -83,8 +86,11 @@ class ListingRepository:
         # FTS syntax is never exposed directly: quoted tokens prevent operator injection.
         tokens = search_terms(query)
         if not tokens:
-            return []
-        fts_query = " OR ".join(f'"{token}"' for token in tokens)
+            raw_words = set(re.findall(r"[\w]+", query.lower(), flags=re.UNICODE))
+            return self.recent(source, limit) if raw_words & GENERIC_CATALOGUE_WORDS else []
+        # Prefix matching handles simple inflections (bedroom/bedrooms) while AND
+        # prevents filters such as "3 bedrooms" from returning one-bedroom records.
+        fts_query = " AND ".join(f'"{token}"*' for token in tokens)
         source_filter = "" if source == "all" else " AND l.source = ?"
         params: list[object] = [fts_query]
         if source != "all":
@@ -96,6 +102,39 @@ class ListingRepository:
         with self._connection() as con:
             rows = con.execute(sql, params).fetchall()
         return [Listing(**dict(row)) for row in rows]
+
+    @staticmethod
+    def _price_bounds(price: str | None) -> tuple[float, float] | None:
+        if not price:
+            return None
+        values = []
+        for raw in re.findall(r"\d[\d,.]*", price):
+            try:
+                values.append(float(raw.replace(",", "")))
+            except ValueError:
+                continue
+        return (min(values), max(values)) if values else None
+
+    def search_plan(self, plan: QueryPlan, source: str = "all") -> list[Listing]:
+        records = self.recent(source, 1_000)
+        if plan.location:
+            needle = plan.location.casefold()
+            records = [item for item in records if needle in (item.location or "").casefold()]
+        if plan.property_type:
+            needle = plan.property_type.casefold()
+            records = [item for item in records if needle in " ".join((item.property_type or "", item.title)).casefold()]
+        if plan.bedrooms is not None:
+            bedroom = str(plan.bedrooms)
+            records = [item for item in records if bedroom in re.findall(r"\d+", item.bedrooms or "")]
+        if plan.min_price is not None:
+            records = [item for item in records if (bounds := self._price_bounds(item.price)) and bounds[1] >= plan.min_price]
+        if plan.max_price is not None:
+            records = [item for item in records if (bounds := self._price_bounds(item.price)) and bounds[0] <= plan.max_price]
+        if plan.sort in {"price_asc", "price_desc"}:
+            records = [item for item in records if self._price_bounds(item.price)]
+            endpoint = 0 if plan.sort == "price_asc" else 1
+            records.sort(key=lambda item: self._price_bounds(item.price)[endpoint], reverse=plan.sort == "price_desc")
+        return records[:plan.limit]
 
     def recent(self, source: str = "all", limit: int = 20) -> list[Listing]:
         where, params = ("", [limit]) if source == "all" else ("WHERE source = ?", [source, limit])

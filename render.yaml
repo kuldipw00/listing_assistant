@@ -2,6 +2,7 @@ services:
   - type: web
     name: dar-listings-chatbot
     runtime: docker
+    plan: free
     healthCheckPath: /health
     envVars:
       - key: OPENROUTER_API_KEY
@@ -9,8 +10,4 @@ services:
       - key: OPENROUTER_MODEL
         value: openrouter/free
       - key: DATABASE_PATH
-        value: /var/data/listings.db
-    disk:
-      name: listing-data
-      mountPath: /var/data
-      sizeGB: 1
+        value: /app/data/listings.db

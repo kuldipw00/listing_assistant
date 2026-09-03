@@ -4,7 +4,7 @@ import re
 
 from langgraph.graph import END, START, StateGraph
 
-from app.ai import citations_for
+from app.ai import citations_for, plan_query
 from app.models import Citation, ConversationTurn, Listing
 from app.safety import screen_message
 
@@ -45,8 +45,24 @@ def build_chat_graph(repository, settings):
         return {"answer": "Hello! I can help you explore the collected DarGlobal and Wasalt property listings. Try asking for apartments, villas, a city, or a number of bedrooms.", "citations": [], "grounded": False}
 
     async def retrieve(state: ChatState) -> dict:
-        # No model call happens before this deterministic, local catalogue search.
-        return {"matches": repository.search(state["message"], state["source"])}
+        # The LLM interprets arbitrary wording, but the database applies every
+        # filter and sort so the selected listings remain deterministic.
+        plan = None
+        if settings.openrouter_api_key:
+            plan = await plan_query(state["message"], settings.openrouter_api_key, settings.openrouter_model, state.get("history", []))
+        matches = repository.search_plan(plan, state["source"]) if plan else repository.search(state["message"], state["source"])
+        # Short constraint follow-ups (for example, "under 10k") depend on the
+        # preceding property search. Reuse only the latest user query, never an
+        # assistant response, so retrieval remains grounded in catalogue data.
+        is_constraint_follow_up = bool(re.match(
+            r"\s*(?:under|below|over|above|between|cheaper|less|more|within|at\s+most|at\s+least)\b",
+            state["message"], flags=re.IGNORECASE,
+        ))
+        if not matches and is_constraint_follow_up:
+            previous_user = next((turn.content for turn in reversed(state.get("history", [])) if turn.role == "user"), None)
+            if previous_user:
+                matches = repository.search(previous_user, state["source"])
+        return {"matches": matches}
 
     def route_after_retrieval(state: ChatState) -> Literal["no_match", "answer"]:
         return "answer" if state.get("matches") else "no_match"
