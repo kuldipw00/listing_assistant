@@ -20,12 +20,18 @@ function App() {
   const [source, setSource] = useState("all");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const controller = useRef(null);
   const active = conversations.find((item) => item.id === activeId) || conversations[0];
 
   useEffect(() => localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations)), [conversations]);
+  useEffect(() => {
+    const closeOnEscape = (event) => { if (event.key === "Escape") setSidebarOpen(false); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, []);
   const updateActive = (updater) => setConversations((items) => items.map((item) => item.id === active.id ? updater(item) : item));
-  const createChat = () => { const next = newConversation(); setConversations((items) => [next, ...items]); setActiveId(next.id); setInput(""); };
+  const createChat = () => { const next = newConversation(); setConversations((items) => [next, ...items]); setActiveId(next.id); setInput(""); setSidebarOpen(false); };
   const choosePrompt = (prompt) => { setInput(prompt); document.querySelector("textarea")?.focus(); };
 
   const appendToken = (assistantId, text) => updateActive((chat) => ({ ...chat, messages: chat.messages.map((message) => message.id === assistantId ? { ...message, content: message.content + text } : message) }));
@@ -66,8 +72,9 @@ function App() {
 
   const empty = !active.messages.length;
   return <div className="app-shell">
-    <aside className="sidebar"><div className="brand"><span className="brand-mark">D</span><span>Dar Assistant</span></div><button className="new-chat" onClick={createChat}>＋ New chat</button><div className="history-label">Recent</div><nav className="history">{conversations.map((chat) => <button key={chat.id} onClick={() => setActiveId(chat.id)} className={chat.id === active.id ? "history-item active" : "history-item"}>{chat.title}</button>)}</nav><div className="sidebar-foot">Public listing data only<br/>Verify availability with sources.</div></aside>
-    <main className="chat-pane"><header><div><h1>DarGlobal & Wasalt</h1><p>Property research, grounded in public listings.</p></div><select value={source} onChange={(event) => setSource(event.target.value)} aria-label="Listing source"><option value="all">All sources</option><option value="dar_global">DarGlobal</option><option value="wasalt">Wasalt</option></select></header>
+    <button className={sidebarOpen ? "sidebar-backdrop open" : "sidebar-backdrop"} onClick={() => setSidebarOpen(false)} aria-label="Close conversation menu" tabIndex={sidebarOpen ? 0 : -1} />
+    <aside id="conversation-sidebar" className={sidebarOpen ? "sidebar open" : "sidebar"} aria-label="Conversations"><div className="brand"><span className="brand-mark">D</span><span>Dar Assistant</span><button className="close-sidebar" onClick={() => setSidebarOpen(false)} aria-label="Close conversation menu">×</button></div><button className="new-chat" onClick={createChat}>＋ New chat</button><div className="history-label">Recent</div><nav className="history">{conversations.map((chat) => <button key={chat.id} onClick={() => { setActiveId(chat.id); setSidebarOpen(false); }} className={chat.id === active.id ? "history-item active" : "history-item"}>{chat.title}</button>)}</nav><div className="sidebar-foot">Public listing data only<br/>Verify availability with sources.</div></aside>
+    <main className="chat-pane"><header><button className="menu-button" onClick={() => setSidebarOpen(true)} aria-label="Open conversation menu" aria-controls="conversation-sidebar" aria-expanded={sidebarOpen}>☰</button><div className="header-title"><h1>DarGlobal & Wasalt</h1><p>Property research, grounded in public listings.</p></div><select value={source} onChange={(event) => setSource(event.target.value)} aria-label="Listing source"><option value="all">All sources</option><option value="dar_global">DarGlobal</option><option value="wasalt">Wasalt</option></select></header>
       <section className={empty ? "messages empty" : "messages"}>{empty ? <div className="welcome"><div className="welcome-icon">✦</div><h2>How can I help with your property search?</h2><p>Ask about property types or features found in the collected catalogue.</p><div className="prompts"><button onClick={() => choosePrompt("Show apartments")}>Show apartments</button><button onClick={() => choosePrompt("Show villas")}>Show villas</button><button onClick={() => choosePrompt("Show land listings")}>Show land listings</button></div></div> : active.messages.map((message) => <article key={message.id} className={`message ${message.role}`}><div className="avatar">{message.role === "user" ? "You" : "D"}</div><div className="bubble">{message.pending && !message.content ? <div className="thinking"><i></i><i></i><i></i><span>{status || "Thinking…"}</span></div> : <div className="answer-text">{message.content}</div>}{!message.pending && message.citations?.length > 0 && <div className="citations"><small>Sources</small>{message.citations.map((citation) => <a key={citation.url} href={citation.url} target="_blank" rel="noreferrer">↗ {citation.title}<span>{citation.source.replace("_", " ")}</span></a>)}</div>}</div></article>)}</section>
       <footer><form onSubmit={submit} className="composer"><textarea value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submit(); } }} placeholder="Message Dar Assistant…" maxLength="1500" rows="1" disabled={busy} /><button type="submit" disabled={!input.trim() || busy} aria-label="Send message">↑</button></form><p>Responses use retrieved public listing data. Do not share personal or payment information.</p></footer>
     </main>
